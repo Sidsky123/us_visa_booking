@@ -1,8 +1,11 @@
 import re
+import sys
 import traceback
 from datetime import datetime
-from time import sleep
+from time import sleep, time
 from typing import Union, List
+
+from selenium.common.exceptions import TimeoutException
 
 import requests
 from selenium import webdriver
@@ -12,9 +15,23 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from legacy.gmail import GMail, Message
+from api_rescheduler import api_reschedule as api_reschedule_book
 from legacy_rescheduler import legacy_reschedule
 from request_tracker import RequestTracker
 from settings import *
+
+
+# Phrases that mean the booking system is temporarily unavailable; we stop the script when seen.
+SYSTEM_UNAVAILABLE_PHRASES = (
+    "system is busy",
+    "system not available",
+    "please try again later",
+    "no dates available",
+)
+
+
+class SystemUnavailableError(Exception):
+    """Raised when the site shows system busy / not available; script should stop."""
 
 
 def log_message(message: str) -> None:
@@ -37,7 +54,8 @@ def get_chrome_driver() -> WebDriver:
     return driver
 
 
-def login(driver: WebDriver) -> None:
+def login(driver: WebDriver) -> bool:
+    """Attempt login. Returns True if login succeeded (Continue button appeared), False otherwise."""
     driver.get(LOGIN_URL)
     timeout = TIMEOUT
 
@@ -61,6 +79,32 @@ def login(driver: WebDriver) -> None:
     )
     login_button.click()
 
+    # Success = "Continue" button appears; failure = still on sign_in page
+    try:
+        WebDriverWait(driver, timeout).until(
+            EC.element_to_be_clickable((By.LINK_TEXT, "Continue"))
+        )
+        return True
+    except TimeoutException:
+        pass
+    if "sign_in" in driver.current_url:
+        return False
+    return False
+
+
+def try_login_once_and_exit_if_failed() -> None:
+    """Try to login once. If login fails, print message and exit."""
+    log_message("Checking login credentials...")
+    driver = get_chrome_driver()
+    try:
+        if not login(driver):
+            log_message("Login failed. Please provide correct email and password in your .env file.")
+            driver.quit()
+            sys.exit(1)
+        log_message("Login successful. Proceeding with reschedule checks.")
+    finally:
+        driver.quit()
+
 
 def get_appointment_page(driver: WebDriver) -> None:
     timeout = TIMEOUT
@@ -75,11 +119,26 @@ def get_appointment_page(driver: WebDriver) -> None:
     driver.get(appointment_url)
 
 
+# Seconds to wait for the dates API response; avoid hanging on slow/dropped connections
+DATE_REQUEST_TIMEOUT = 30
+# Retries for transient connection errors (e.g. RemoteDisconnected) within one attempt
+DATE_REQUEST_CONNECTION_RETRIES = 3
+
+
+def check_system_available(driver: WebDriver) -> None:
+    """Raise SystemUnavailableError if the current page shows system busy / not available."""
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        return
+    for phrase in SYSTEM_UNAVAILABLE_PHRASES:
+        if phrase in body_text:
+            raise SystemUnavailableError(f"Site says: '{phrase}'. Stopping.")
+
+
 def get_available_dates(
     driver: WebDriver, request_tracker: RequestTracker
 ) -> Union[List[datetime.date], None]:
-    request_tracker.log_retry()
-    request_tracker.retry()
     schedule_base = driver.current_url.split("/appointment")[0]
     request_url = schedule_base + "/appointment" + AVAILABLE_DATE_REQUEST_SUFFIX
     request_header_cookie = "".join(
@@ -88,15 +147,34 @@ def get_available_dates(
     request_headers = REQUEST_HEADERS.copy()
     request_headers["Cookie"] = request_header_cookie
     request_headers["User-Agent"] = driver.execute_script("return navigator.userAgent")
-    try:
-        response = requests.get(request_url, headers=request_headers)
-    except Exception as e:
-        log_message(f"Get available dates request failed: {e}")
-        return None
+    request_headers["Referer"] = driver.current_url
+    request_headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
+
+    sleep(1)  # Brief pause so server isn't hit the instant after page load
+    last_error = None
+    for attempt in range(DATE_REQUEST_CONNECTION_RETRIES):
+        try:
+            response = requests.get(
+                request_url,
+                headers=request_headers,
+                timeout=DATE_REQUEST_TIMEOUT,
+            )
+            break
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            last_error = e
+            if attempt < DATE_REQUEST_CONNECTION_RETRIES - 1:
+                sleep(2 + attempt * 2)  # 2s, 4s backoff before retry
+                continue
+            log_message(f"Get available dates request failed (after {DATE_REQUEST_CONNECTION_RETRIES} tries): {last_error}")
+            return None
     if response.status_code != 200:
         log_message(f"Failed with status code {response.status_code}")
         log_message(f"Response Text: {response.text}")
         return None
+    response_lower = response.text.lower()
+    for phrase in SYSTEM_UNAVAILABLE_PHRASES:
+        if phrase in response_lower:
+            raise SystemUnavailableError(f"API response contains: '{phrase}'. Stopping.")
     try:
         dates_json = response.json()
     except:
@@ -108,14 +186,17 @@ def get_available_dates(
 
 
 def reschedule(driver: WebDriver, retryCount: int = 0) -> bool:
+    # Per-session tracker: always use fixed max retries and max time
     date_request_tracker = RequestTracker(
-        retryCount if (retryCount > 0) else DATE_REQUEST_MAX_RETRY,
-        DATE_REQUEST_DELAY * retryCount if (retryCount > 0) else DATE_REQUEST_MAX_TIME
+        DATE_REQUEST_MAX_RETRY,
+        DATE_REQUEST_MAX_TIME,
     )
     while date_request_tracker.should_retry():
+        check_system_available(driver)
         dates = get_available_dates(driver, date_request_tracker)
         if not dates:
-            log_message("Error occured when requesting available dates")
+            date_request_tracker.record_failure()
+            log_message("Error occurred when requesting available dates")
             sleep(DATE_REQUEST_DELAY)
             continue
         earliest_available_date = dates[0]
@@ -130,7 +211,17 @@ def reschedule(driver: WebDriver, retryCount: int = 0) -> bool:
                     continue
             log_message(f"FOUND SLOT ON {earliest_available_date}!!!")
             try:
-                if legacy_reschedule(driver, earliest_available_date):
+                # Try fast API booking first when enabled; fall back to UI if it fails
+                booked = (
+                    api_reschedule_book(driver, earliest_available_date)
+                    if USE_API_BOOKING
+                    else False
+                )
+                if not booked:
+                    if USE_API_BOOKING:
+                        log_message("API booking failed or slot taken, trying UI...")
+                    booked = legacy_reschedule(driver, earliest_available_date)
+                if booked:
                     gmail = GMail(f"{GMAIL_SENDER_NAME} <{GMAIL_EMAIL}>", GMAIL_APPLICATION_PWD)
                     msg = Message(
                         f"Visa Appointment Rescheduled for {earliest_available_date}",
@@ -147,7 +238,10 @@ def reschedule(driver: WebDriver, retryCount: int = 0) -> bool:
                 traceback.print_exc()
                 continue
         else:
-            log_message(f"Earliest available date is {earliest_available_date}")
+            log_message(
+                f"Earliest available date is {earliest_available_date} "
+                f"(acceptable range: {EARLIEST_ACCEPTABLE_DATE} to {LATEST_ACCEPTABLE_DATE} — slot not in range)"
+            )
         sleep(DATE_REQUEST_DELAY)
     return False
 
@@ -158,7 +252,10 @@ def reschedule_with_new_session(retryCount: int = DATE_REQUEST_MAX_RETRY) -> boo
     timeout = TIMEOUT
     while session_failures < NEW_SESSION_AFTER_FAILURES:
         try:
-            login(driver)
+            if not login(driver):
+                log_message("Login failed. Please provide correct email and password in your .env file.")
+                driver.quit()
+                sys.exit(1)
             get_appointment_page(driver)
             policy_checkbox_limit = WebDriverWait(driver, timeout).until(EC.element_to_be_clickable((By.CLASS_NAME, "icheckbox")))
             policy_checkbox_limit.click()
@@ -170,7 +267,11 @@ def reschedule_with_new_session(retryCount: int = DATE_REQUEST_MAX_RETRY) -> boo
             session_failures += 1
             sleep(FAIL_RETRY_DELAY)
             continue
-    rescheduled = reschedule(driver, retryCount)
+    try:
+        rescheduled = reschedule(driver, retryCount)
+    except SystemUnavailableError:
+        driver.quit()
+        raise
     driver.quit()
     if rescheduled:
         return True
@@ -184,6 +285,9 @@ if __name__ == "__main__":
     log_message(f"User Consulate: {USER_CONSULATE}")
     log_message(f"Earliest Acceptable Date: {EARLIEST_ACCEPTABLE_DATE}")
     log_message(f"Latest Acceptable Date: {LATEST_ACCEPTABLE_DATE}")
+    log_message("(Dates are read from .env at startup — restart the script after changing .env)")
+
+    try_login_once_and_exit_if_failed()
 
     if EXCLUSION_DATE_RANGES:
         log_message("Excluded Date Ranges:")
@@ -192,18 +296,37 @@ if __name__ == "__main__":
     else:
         log_message("No date ranges excluded")
 
-    while True:
-        session_count += 1
-        log_message(f"Attempting with new session #{session_count}")
-        rescheduled = reschedule_with_new_session()
-        sleep(NEW_SESSION_DELAY)
-        if rescheduled:
-            break
-    gmail = GMail(f"{GMAIL_SENDER_NAME} <{GMAIL_EMAIL}>", GMAIL_APPLICATION_PWD)
-    msg = Message(
-        f"Rescheduler Program Exited",
-        to=f"{RECEIVER_NAME} <{RECEIVER_EMAIL}>",
-        text=f"The rescheduler program has exited on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}."
-    )
-    gmail.send(msg)
-    gmail.close()
+    run_start = time()
+    try:
+        while True:
+            if MAX_RUNTIME_HOURS > 0:
+                elapsed_hours = (time() - run_start) / 3600
+                if elapsed_hours >= MAX_RUNTIME_HOURS:
+                    log_message(f"Reached max runtime ({MAX_RUNTIME_HOURS} hours). Stopping.")
+                    break
+            session_count += 1
+            if MAX_SESSIONS and session_count > MAX_SESSIONS:
+                log_message(f"Reached max sessions ({MAX_SESSIONS}). Stopping.")
+                break
+            log_message(f"Attempting with new session #{session_count}")
+            rescheduled = reschedule_with_new_session()
+            sleep(NEW_SESSION_DELAY)
+            if rescheduled:
+                break
+    except SystemUnavailableError as e:
+        log_message(str(e))
+        log_message("Stopping script.")
+        sys.exit(1)
+    try:
+        gmail = GMail(f"{GMAIL_SENDER_NAME} <{GMAIL_EMAIL}>", GMAIL_APPLICATION_PWD)
+        msg = Message(
+            f"Rescheduler Program Exited",
+            to=f"{RECEIVER_NAME} <{RECEIVER_EMAIL}>",
+            text=f"The rescheduler program has exited on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}."
+        )
+        gmail.send(msg)
+        gmail.close()
+        log_message("Exit notification email sent.")
+    except Exception as e:
+        log_message(f"Failed to send exit notification email: {e}")
+        traceback.print_exc()

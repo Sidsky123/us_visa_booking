@@ -1,99 +1,172 @@
-# US Visa Rescheduler for Canada
+# US Visa Appointment Rescheduler (Canada)
 
-A simple Python script for making US visa interview appointments in Canada
+Automatically monitors [ais.usvisa-info.com](https://ais.usvisa-info.com/en-ca/) for earlier US visa interview slots at your Canadian consulate and reschedules when a date in your range appears.
+
+Built on top of the community [usvisa-ca](https://github.com/kcajc/usvisa-ca) project, with faster API-based booking, smarter retries, and more configuration options.
 
 ## Features
 
-- Automatically checks for available visa interview slots at your selected consulate
-- Supports multiple consulate locations across Canada
-- Configurable date ranges for appointment scheduling
-- Email notifications when appointments are found or rescheduled
-- Support for excluding specific date ranges
-- Headless operation mode for unattended running
-- Test mode for safe testing without actual rescheduling
-- Automatic retry mechanism with configurable delays
-- Support for multiple applicants in a single appointment
+- Polls for available appointment dates on a schedule you control (default: every 2 minutes)
+- Books via **fast HTTP API** when possible, with **Selenium UI fallback**
+- Configurable acceptable date range and up to 9 exclusion ranges
+- Gmail notifications on successful reschedule and when the script exits
+- **Test mode** — runs the full flow without confirming the final booking
+- Stops automatically when the site reports “system busy” / unavailable
+- Optional max runtime (default 7 hours) and max session limits
+- Headless mode for unattended runs
 
 ## Prerequisites
 
-- Python 3.x installed
-- An existing US visa appointment booked on https://ais.usvisa-info.com/en-ca/
-- Gmail account for notifications (optional but recommended)
+- **Python 3.9+**
+- **Google Chrome** installed
+- An **existing US visa appointment** on [ais.usvisa-info.com/en-ca](https://ais.usvisa-info.com/en-ca/)
+- Gmail account with an [App Password](https://support.google.com/mail/answer/185833) (for email notifications)
 
-## Installation
+## Quick start
 
-1. Clone this repository
-2. Install dependencies:
+### 1. Clone and install
 
-```sh
+```bash
+git clone https://github.com/Sidsky123/us_visa_booking.git
+cd us_visa_booking
+
+python -m venv .venv
+
+# Windows
+.\.venv\Scripts\activate
+
+# macOS / Linux
+source .venv/bin/activate
+
 pip install -r requirements.txt
 ```
 
-Supported Consulate locations:
+### 2. Configure
 
-```python
-CONSULATES = {
-    "Calgary": 89,
-    "Halifax": 90,
-    "Montreal": 91,
-    "Ottawa": 92,
-    "Quebec": 93,
-    "Toronto": 94,
-    "Vancouver": 95
-} # Only Toronto and Vancouver consulates are verified
+Copy the example env file and edit it:
+
+```bash
+copy .env.example .env   # Windows
+cp .env.example .env     # macOS / Linux
 ```
 
-Add a new `.env` file to the root of the project, this file will be used to configure parameters for the script. You can use the following parameters:
+Required in `.env`:
 
-```
-USER_EMAIL=""   # The email address for your https://ais.usvisa-info.com/en-ca/niv/users/sign_in account
-USER_PASSWORD=""    # The password for your  https://ais.usvisa-info.com/en-ca/niv/users/sign_in account
-EARLIEST_ACCEPTABLE_DATE="" # The earliest interview date you are looking for
-LATEST_ACCEPTABLE_DATE=""   # The latest acceptable interview date
-USER_CONSULATE="" # Use one of the cosulate names from above
-GMAIL_SENDER_NAME=""    # Name of sender on email
-GMAIL_EMAIL=""  # Sender email account
-GMAIL_APPLICATION_PWD=""    # Use the app password you generated for application -- check https://support.google.com/mail/answer/185833?hl=en
-RECEIVER_NAME=""    # Recipient name
-RECEIVER_EMAIL=""   # Recipient email
-EXCLUSION_START_DATE_1=""   # Start date for first excluded date range
-EXCLUSION_END_DATE_1=""     # End date for first excluded date range
-EXCLUSION_START_DATE_2=""   # Start date for second excluded date range
-EXCLUSION_END_DATE_2=""     # End date for second excluded date range
-```
+| Variable | Description |
+|----------|-------------|
+| `USER_EMAIL` | Login email for ais.usvisa-info.com |
+| `USER_PASSWORD` | Login password |
+| `EARLIEST_ACCEPTABLE_DATE` | Earliest date you want (YYYY-MM-DD) |
+| `LATEST_ACCEPTABLE_DATE` | Latest date you want (YYYY-MM-DD) |
+| `USER_CONSULATE` | One of: Calgary, Halifax, Montreal, Ottawa, Quebec, Toronto, Vancouver |
 
-You can add upto 9 exclusion date ranges. Each date range to be excluded using the syntax `EXCLUSION_START_DATE_{i}` and `EXCLUSION_END_DATE_{i}` where `i` can be replaced by numbers between 1 to 9.
+Optional (for email):
 
-### Find a slot and book it automatically
+| Variable | Description |
+|----------|-------------|
+| `GMAIL_SENDER_NAME` | Display name for sender |
+| `GMAIL_EMAIL` | Gmail address |
+| `GMAIL_APPLICATION_PWD` | Gmail App Password (not your normal password) |
+| `RECEIVER_NAME` | Notification recipient name |
+| `RECEIVER_EMAIL` | Notification recipient email |
 
-```sh
+Optional tuning (in `.env`):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DATE_REQUEST_DELAY` | `120` | Seconds between date checks |
+| `DATE_REQUEST_MAX_RETRY` | `5` | Max failed API calls per browser session |
+| `DATE_REQUEST_MAX_TIME` | `900` | Max seconds per browser session (15 min) |
+| `MAX_RUNTIME_HOURS` | `7` | Stop after this many hours (`0` = no limit) |
+| `MAX_SESSIONS` | `0` | Stop after N sessions (`0` = no limit) |
+
+Exclusion ranges (optional): `EXCLUSION_START_DATE_1` / `EXCLUSION_END_DATE_1` through `_9`.
+
+### 3. Review `settings.py`
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `TEST_MODE` | `False` | `True` = run booking flow but **do not** click final confirm |
+| `USE_API_BOOKING` | `True` | Try fast HTTP booking first; fall back to UI if it fails |
+| `SHOW_GUI` | `True` | `False` = headless Chrome |
+
+**Always test with `TEST_MODE = True` first.** Set `LATEST_ACCEPTABLE_DATE` to a date you would genuinely accept before turning test mode off.
+
+### 4. Run
+
+```bash
 python reschedule.py
 ```
 
-See the script in action. Once you're satisfied with its functionality, set `TEST_MODE` to `False` in `settings.py`. For a headless operation, you can also set `SHOW_GUI` to `False` and allow the script to run unattended.
+On Windows with a venv:
 
-Note `detect_and_notify.py` is no longer maintained.
+```bash
+.\.venv\Scripts\python.exe reschedule.py
+```
 
-## Caution
+The script logs in, opens the appointment page, and checks for slots until it books one, hits a limit, sees “system busy”, or you stop it (Ctrl+C).
 
-It may not always be feasible to reschedule an appointment multiple times. Therefore, it's crucial to use `TEST_MODE = True` for testing purposes and ensure the `LATEST_ACCEPTABLE_DATE` is genuinely acceptable to you.
+## How it works
 
-Consulates other than Toronto and Vancouver are not tested.
+```
+Login (once) → loop:
+  New browser session
+    → GET available dates (API, same cookies as browser)
+    → If slot in your range:
+         1. API booking (GET times + POST appointment) — fast
+         2. If API fails → UI booking (datepicker + confirm)
+         3. If booked → send Gmail notification
+    → Wait DATE_REQUEST_DELAY, repeat until session time/failure limit
+  → Wait NEW_SESSION_DELAY, start next session
+```
 
-## Contribution
+- Dates are read from `.env` **at startup** — restart the script after changing `.env`.
+- Booking happens **before** the success email is sent.
+- If Gmail credentials are wrong, the reschedule may still succeed but email will fail.
 
-Please feel free to report issues. PRs are welcomed and greatly appreciated!
+## Consulates
 
-One improvement I'm interested in is rewriting `legacy_rescheduler` using `requests`.
+| City | ID |
+|------|-----|
+| Calgary | 89 |
+| Halifax | 90 |
+| Montreal | 91 |
+| Ottawa | 92 |
+| Quebec | 93 |
+| Toronto | 94 |
+| Vancouver | 95 |
 
-## Special thanks
+Toronto and Vancouver are the most tested. Other cities may work but are not guaranteed.
 
-Huge thanks to [@jywyq](https://github.com/jywyq) for adding the Gmail notification feature.
+## Troubleshooting
 
-Huge thanks to [@bsingh-kpt](https://github.com/bsingh-kpt) for (finally!) fixing the `legacy_rescheduler` in Mar 2025.
+| Issue | What to try |
+|-------|-------------|
+| Login failed | Check `USER_EMAIL` / `USER_PASSWORD` in `.env` |
+| Wrong date range in logs | Restart script after editing `.env` |
+| `SSLError` / connection errors | Transient; script retries and starts a new session |
+| `System is busy` | Script stops intentionally; run again later |
+| Gmail `535 BadCredentials` | Use a Gmail **App Password**, not your login password |
+| Slot found but booking fails | Slot may have been taken; API path falls back to UI |
+| `day not selectable` in UI | Slot gone between API check and click; normal for competitive slots |
 
-Thanks to [@trungnguyen21](https://github.com/trungnguyen21) and [@saroopskesav](https://github.com/saroopskesav) for helping with the consulate numbers in other cities.
+## Project structure
+
+```
+reschedule.py          Main entry point
+api_rescheduler.py     Fast HTTP booking (times API + POST)
+legacy_rescheduler.py  Selenium UI booking fallback
+settings.py            App settings and consulate IDs
+request_tracker.py     Per-session retry/time limits
+legacy/gmail/          Email notifications
+```
 
 ## Disclaimer
 
-This script is provided as-is for the purpose of assisting individuals in rescheduling appointments. While it has been developed with care and with the intention of being helpful, it comes with no guarantees or warranties of any kind, either expressed or implied. By using this script, you acknowledge and agree that you are doing so at your own risk. The author(s) or contributor(s) of this script shall not be held liable for any direct or indirect damages that arise from its use. Please ensure that you understand the actions performed by this script before running it, and consider the ethical and legal implications of its use in your context.
+This tool is provided as-is with no warranty. Use at your own risk. You are responsible for understanding what the script does and for complying with the visa site’s terms of service. Rescheduling limits may apply on the official site — use `TEST_MODE` before running for real.
+
+## Credits
+
+- Based on [kcajc/usvisa-ca](https://github.com/kcajc/usvisa-ca)
+- Gmail notifications from [@jywyq](https://github.com/jywyq)
+- Legacy rescheduler fixes from [@bsingh-kpt](https://github.com/bsingh-kpt)

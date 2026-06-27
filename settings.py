@@ -65,11 +65,13 @@ RECEIVER_EMAIL = os.getenv("RECEIVER_EMAIL")
 # from local import *
 
 # See the automation in action
-SHOW_GUI = False  # toggle to false if you don't want to see the browser
+SHOW_GUI = True # toggle to false if you don't want to see the browser
 
 # If you just want to see the program run WITHOUT clicking the confirm reschedule button
 # For testing, also set a date really far away so the app actually tries to reschedule
 TEST_MODE = False
+# Use fast API booking (GET times + POST) when possible; set False to use UI only
+USE_API_BOOKING = True
 
 # Don't change the following unless you know what you are doing
 DETACH = True
@@ -77,9 +79,18 @@ NEW_SESSION_AFTER_FAILURES = 5
 NEW_SESSION_DELAY = 300
 TIMEOUT = 10
 FAIL_RETRY_DELAY = 180
-DATE_REQUEST_DELAY = 180
-DATE_REQUEST_MAX_RETRY = 5
-DATE_REQUEST_MAX_TIME = 15 * 60
+# Delay between date checks (seconds). 120 = check every 2 minutes.
+DATE_REQUEST_DELAY = int(os.getenv("DATE_REQUEST_DELAY", "120"))
+# Per-session limits: we stop this browser session and start a fresh one after either:
+# - DATE_REQUEST_MAX_RETRY failed date fetches (e.g. connection errors), or
+# - DATE_REQUEST_MAX_TIME seconds (so we rotate to a new login and avoid stale cookies).
+# Then we wait NEW_SESSION_DELAY and try again. So the script keeps running until you get a slot.
+DATE_REQUEST_MAX_RETRY = int(os.getenv("DATE_REQUEST_MAX_RETRY", "5"))
+DATE_REQUEST_MAX_TIME = int(os.getenv("DATE_REQUEST_MAX_TIME", str(15 * 60)))  # 15 min default
+# Optional: stop after this many sessions (0 = no limit, run until rescheduled or Ctrl+C)
+MAX_SESSIONS = int(os.getenv("MAX_SESSIONS", "0"))
+# Optional: max total runtime in hours (0 = no limit). Default 7 hours.
+MAX_RUNTIME_HOURS = float(os.getenv("MAX_RUNTIME_HOURS", "7"))
 LOGIN_URL = "https://ais.usvisa-info.com/en-ca/niv/users/sign_in"
 AVAILABLE_DATE_REQUEST_SUFFIX = f"/days/{CONSULATES[USER_CONSULATE]}.json?appointments[expedite]=false"
 APPOINTMENT_PAGE_URL = "https://ais.usvisa-info.com/en-ca/niv/schedule/{id}/appointment"

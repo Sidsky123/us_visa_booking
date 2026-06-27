@@ -11,7 +11,8 @@ from settings import TEST_MODE, NUM_PARTICIPANTS
 # This is frankly very, very bad and should be rewritten with requests
 # when I get a test account
 def legacy_reschedule(driver: WebDriver, date_to_book: date):
-    driver.refresh()
+    # No refresh: we're already on the appointment page (same session that got dates).
+    # Skipping refresh saves several seconds so the slot is less likely to be taken.
 
     # Continue btn: applicable when there are more than one applicant for scheduling
     if NUM_PARTICIPANTS > 1:
@@ -27,44 +28,93 @@ def legacy_reschedule(driver: WebDriver, date_to_book: date):
             )
         )
     )
-    sleep(2)
     date_selection_box.click()
+    WebDriverWait(driver, 10).until(
+        EC.visibility_of_element_located((By.ID, "ui-datepicker-div"))
+    )
 
-    # Move to next month
-    def next_month():
-        driver.find_element(By.XPATH, "//div[@id='ui-datepicker-div']/div[2]/div/a").click()
+    # Datepicker nav: next/prev month (jQuery UI classes or fallback XPath)
+    def _click_next():
+        try:
+            driver.find_element(By.CLASS_NAME, "ui-datepicker-next").click()
+        except Exception:
+            driver.find_element(By.XPATH, "//div[@id='ui-datepicker-div']/div[2]/div/a").click()
+        sleep(0.3)
 
-    # Check if avalible in current month
-    def cur_month_ava():
-        month = driver.find_element(By.XPATH, "//div[@id='ui-datepicker-div']/div[1]/table/tbody")
-        dates = month.find_elements(By.TAG_NAME, "td")
-        for date in dates:
-            if date.get_attribute("class") == " undefined":
-                ava_date_btn = date.find_element(By.TAG_NAME, "a")
-                return True
+    def _click_prev():
+        try:
+            driver.find_element(By.CLASS_NAME, "ui-datepicker-prev").click()
+        except Exception:
+            # Some datepickers: first link = prev, second = next
+            links = driver.find_elements(By.XPATH, "//div[@id='ui-datepicker-div']/div[2]//a")
+            if len(links) >= 1:
+                links[0].click()
+        sleep(0.3)
+
+    def get_displayed_month_year():
+        title = driver.find_element(By.CLASS_NAME, "ui-datepicker-title").text.strip()
+        # e.g. "March 2026" or "March" in one span and "2026" in another
+        parts = title.split()
+        if len(parts) >= 2:
+            month_str, year_str = parts[0], parts[-1]
+            try:
+                dt = datetime.strptime(f"{month_str} {year_str}", "%B %Y")
+                return dt.month, dt.year
+            except ValueError:
+                dt = datetime.strptime(f"{month_str} {year_str}", "%b %Y")
+                return dt.month, dt.year
+        return None, None
+
+    def _wait_month_change(prev_month_year):
+        try:
+            WebDriverWait(driver, 5).until(lambda d: get_displayed_month_year() != prev_month_year)
+        except Exception:
+            # Some UIs don't update the title reliably; avoid a hard failure
+            sleep(0.2)
+
+    # Navigate to the target month/year so we can click the slot we want (minimizes delay)
+    print("Trying to pick time and reschedule...")
+    target_month, target_year = date_to_book.month, date_to_book.year
+    max_nav = 60  # avoid infinite loop; allow farther navigation
+    for _ in range(max_nav):
+        disp_month, disp_year = get_displayed_month_year()
+        if (disp_month, disp_year) == (target_month, target_year):
+            break
+        if (disp_year, disp_month) < (target_year, target_month):
+            prev = (disp_month, disp_year)
+            _click_next()
+            _wait_month_change(prev)
+        else:
+            prev = (disp_month, disp_year)
+            _click_prev()
+            _wait_month_change(prev)
+    else:
+        print(f"{datetime.now().strftime('%H:%M:%S')} Could not navigate to {date_to_book}\n")
         return False
 
-    # Check the nearest slot is avalible in # months (0 for this month, 1 for next month...) and move to the month
-    def nearest_ava():
-        ava_in = 0
-        cur = cur_month_ava()
-        while not cur:
-            next_month()
-            cur = cur_month_ava()
-            ava_in += 1
-        return ava_in
+    # Click the specific day (must be selectable; don't depend on brittle td.class == " undefined")
+    day_str = str(date_to_book.day)
+    picker = driver.find_element(By.ID, "ui-datepicker-div")
 
-    avalible_in_months = nearest_ava()
+    def find_clickable_day_link():
+        # Clickable days are anchors inside tds that are not unselectable/disabled
+        candidates = picker.find_elements(
+            By.CSS_SELECTOR,
+            "td:not(.ui-datepicker-unselectable):not(.ui-state-disabled) a",
+        )
+        for a in candidates:
+            if a.text.strip() == day_str:
+                return a
+        return None
 
-    # Reschedule if the avalible_in_months is less than or equal to wait month
-    print("Trying to pick time and reschedule...")
-    month = driver.find_element(By.XPATH, "//div[@id='ui-datepicker-div']/div[1]/table/tbody")
-    dates = month.find_elements(By.TAG_NAME, "td")
-    ava_date_btn = None
-    for date in dates:
-        if date.get_attribute("class") == " undefined":
-            ava_date_btn = date.find_element(By.TAG_NAME, "a")
-            break
+    ava_date_btn = find_clickable_day_link()
+    if not ava_date_btn:
+        # One fast retry: sometimes the calendar repaints right after navigation
+        sleep(0.4)
+        ava_date_btn = find_clickable_day_link()
+    if not ava_date_btn:
+        print(f"{datetime.now().strftime('%H:%M:%S')} SLOT '{date_to_book}' no longer available (day not selectable)\n")
+        return False
     ava_date_btn.click()
 
     # confirm selected date
